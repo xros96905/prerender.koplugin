@@ -7,10 +7,10 @@ This plugin builds that cache ahead of time. Copy a batch of new books to the de
 ## How it works
 - Each book is opened with KOReader's own reader, so the cache matches your real font, size, margin and screen settings.
 - Books that already have a cache are skipped (you can turn this off to force a rebuild).
-- The screensaver is held off during a run, and the run pauses if the battery drops below 15% while not charging.
-- A line under the loading bar shows the book being processed, e.g. `Pre-rendering 3/10: Title (42%)`.
-- At the end you get a summary with each book's time and cache size.
-- Pre-rendered books are removed from History and left marked as unopened (both optional), so your library and home screen (e.g. Simple UI) stay as they were.
+- The screensaver and sleep are held off during a run (the same way as KOReader's Keep alive plugin), and the run pauses if the battery drops below 15% while not charging. If the device ever stays awake afterwards (e.g. after a crash), use **Restore sleep settings**; it is also done automatically when KOReader starts.
+- A line under the loading bar shows the book being processed, e.g. `Pre-rendering 3/10: Title (42%)`. A short notice in the top third of the screen confirms each finished book.
+- At the end you get a scrollable summary with each book's time and cache size (problems listed first).
+- Opening a book changes its History entry and its "last read" date. After the run, both are put back: new books are removed from History, books already in it get their old position back, and sorting by last read date is unchanged. Books opened for the first time are left marked as unopened. Both are optional, so your library and home screen (e.g. Simple UI) stay as they were.
 - If KOReader crashes or restarts mid-run, you are asked whether to resume.
 
 ## Install
@@ -20,6 +20,7 @@ Copy this folder to `koreader/plugins/prerender.koplugin/` and restart KOReader.
 **Menu → Tools → Pre-render books**
 - **Pre-render books in current folder** or **Choose folder to pre-render…**
 - **Stop pre-rendering**
+- **Restore sleep settings**: re-enables sleep and the screensaver if they were left disabled.
 - Toggles: include subfolders, skip books that already have a cache, keep books marked as unopened, remove books from History.
 - **Cache size limit**: KOReader's default limit is 64 MB, and older caches are deleted above it. Big books need far more than that. When you start a run with a limit under 1 GB, the plugin offers to raise it to 2048 MB and restart.
 

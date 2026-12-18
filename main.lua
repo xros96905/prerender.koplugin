@@ -22,6 +22,7 @@ local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local PluginShare = require("pluginshare")
 local Size = require("ui/size")
+local TextViewer = require("ui/widget/textviewer")
 local TextWidget = require("ui/widget/textwidget")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
@@ -46,6 +47,10 @@ local running_in_this_process = false
 local progress_label = nil
 local progress_label_last = nil
 local progress_hook_installed = false
+-- Whether we currently hold the screensaver/suspend off.
+local awake_held = false
+-- Whether this process already released a possibly stale sleep lock.
+local sleep_lock_checked = false
 
 local Prerender = WidgetContainer:extend{
     name = "prerender",
@@ -71,11 +76,36 @@ local function getCacheLimitMB()
     return G_reader_settings:readSetting("cre_disk_cache_max_size") or DEFAULT_CACHE_MB
 end
 
-local function keepAwake(on)
-    PluginShare.pause_auto_suspend = on and true or false
+-- Mirrors the bundled KeepAlive plugin. On Kindle, PluginShare.keepalive must
+-- be set while powerd's screensaver is disabled: otherwise AutoSuspend keeps
+-- resetting powerd's t1 timeout, which misbehaves (see autosuspend.koplugin).
+-- force: send the release to powerd even if we don't think we hold it.
+local function keepAwake(on, force)
+    on = on and true or false
+    if on == awake_held and not force then return end
+    awake_held = on
+    PluginShare.pause_auto_suspend = on
+    PluginShare.keepalive = on
     if Device:isKindle() then
         os.execute("lipc-set-prop com.lab126.powerd preventScreenSaver " .. (on and "1" or "0"))
     end
+end
+
+-- Shows an InfoMessage-like widget centred in the top third of the screen,
+-- clear of the centred "Opening file…" panels, but below the progress label.
+local function showInTopThird(widget)
+    local movable = widget.movable
+    if movable then
+        local sh = Screen:getHeight()
+        local box_h = movable:getSize().h
+        local min_top = 2 * Size.margin.small + Size.line.progress + Screen:scaleBySize(40)
+        local top = math.max(min_top, math.floor(sh / 6 - box_h / 2))
+        local offset_y = top - math.floor((sh - box_h) / 2)
+        if offset_y < 0 then
+            movable:setMovedOffset{ x = 0, y = offset_y }
+        end
+    end
+    UIManager:show(widget)
 end
 
 local function basename(path)
@@ -236,6 +266,11 @@ function Prerender:init()
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
     local state = getState()
+    if not sleep_lock_checked and not running_in_this_process then
+        -- Release a lock left behind by a crash or an older version of this plugin.
+        sleep_lock_checked = true
+        keepAwake(false, true)
+    end
     if not state then return end
     -- Let the current view (and Simple UI's home screen) settle first.
     UIManager:scheduleIn(1, function() self:checkState() end)
@@ -249,6 +284,10 @@ function Prerender:onDispatcherRegisterActions()
     Dispatcher:registerAction("prerender_stop", {
         category = "none", event = "PrerenderStop",
         title = _("Stop pre-rendering"), general = true,
+    })
+    Dispatcher:registerAction("prerender_restore_sleep", {
+        category = "none", event = "PrerenderRestoreSleep",
+        title = _("Restore sleep settings (pre-render)"), general = true,
     })
 end
 
@@ -281,7 +320,7 @@ function Prerender:checkState()
 
     if not running_in_this_process then
         -- KOReader was restarted (or crashed) in the middle of a run.
-        keepAwake(false) -- the flag may have survived the crash; Resume sets it again
+        keepAwake(false, true) -- the lock may have survived the crash; Resume sets it again
         if state.current then
             self:recordResult(state, state.current, false, _("interrupted (crash or restart)"))
             state.current = nil
@@ -351,7 +390,7 @@ function Prerender:onReaderReady()
     -- after, and would cover a message shown now. So show it a bit later.
     UIManager:scheduleIn(0.5, function()
         if ReaderUI.instance ~= ui then return end
-        UIManager:show(InfoMessage:new{ text = text, timeout = 2 })
+        showInTopThird(InfoMessage:new{ text = text, timeout = 2 })
     end)
     -- Then close this book (its cache gets written) and open the next one.
     UIManager:scheduleIn(2.5, function()
@@ -420,14 +459,21 @@ function Prerender:prepareRun(folder)
         done = {},
         folder = folder,
         lastfile = G_reader_settings:readSetting("lastfile"),
-        new_in_history = {},
+        -- Per book, what opening it will change, so finishRun can put it back:
+        -- file times (sorting by last read date uses the access time) and
+        -- the History entry's time (false: not in History).
+        snap = {},
         no_sidecar = {}, -- books never opened before: can be left "unopened" afterwards
     }
     local ReadHistory = require("readhistory")
     for _, path in ipairs(queue) do
-        if not ReadHistory:getIndexByFile(path) then
-            state.new_in_history[path] = true
-        end
+        local attr = lfs.attributes(path) or {}
+        local idx = ReadHistory:getIndexByFile(path)
+        state.snap[path] = {
+            atime = attr.access,
+            mtime = attr.modification,
+            hist_time = idx and ReadHistory.hist[idx].time or false,
+        }
         if not DocSettings:hasSidecarFile(path) then
             state.no_sidecar[path] = true
         end
@@ -553,19 +599,7 @@ function Prerender:finishRun()
 
     G_reader_settings:flush() -- persist the cache records
 
-    -- Tidy up History: drop pre-rendered books that weren't in it before.
-    if G_reader_settings:nilOrTrue("prerender_clean_history") then
-        local ReadHistory = require("readhistory")
-        for _, item in ipairs(state.done) do
-            if state.new_in_history and state.new_in_history[item.file] then
-                ReadHistory:removeItemByPath(item.file)
-            end
-        end
-        if state.lastfile then
-            G_reader_settings:saveSetting("lastfile", state.lastfile)
-        end
-        G_reader_settings:flush()
-    end
+    self:restoreFootprint(state)
 
     local ok_count, lines = 0, {}
     for _, item in ipairs(state.done) do
@@ -581,10 +615,95 @@ function Prerender:finishRun()
         end
     end
     logger.info("Prerender: finished", ok_count, "of", state.total)
-    UIManager:show(InfoMessage:new{
-        text = T(_("Pre-rendering finished: %1/%2 book(s) cached.\nTotal cache size: %3 (limit %4 MB)\n\n%5"),
-            ok_count, state.total, formatMB(cacheDirSize()), getCacheLimitMB(), table.concat(lines, "\n")),
+    -- Problems first, so they're not buried under a long list of successes.
+    table.sort(lines, function(a, b)
+        local a_ok, b_ok = a:sub(1, 3) == "✓", b:sub(1, 3) == "✓"
+        if a_ok ~= b_ok then return b_ok end
+        return a < b
+    end)
+    UIManager:show(TextViewer:new{
+        title = T(_("Pre-rendering finished: %1/%2 cached"), ok_count, state.total),
+        text = T(_("Total cache size: %1 (limit %2 MB)"), formatMB(cacheDirSize()), getCacheLimitMB())
+            .. "\n\n" .. table.concat(lines, "\n"),
     })
+end
+
+-- Undo what opening the books changed outside their cache: History entries
+-- and times, "last read" access times (file browser and collections sorting),
+-- and lastfile.
+function Prerender:restoreFootprint(state)
+    local ReaderUI = require("apps/reader/readerui")
+    local open_file = ReaderUI.instance and ReaderUI.instance.document and ReaderUI.instance.document.file
+    local files = {}
+    for _, item in ipairs(state.done) do
+        if item.file ~= open_file then table.insert(files, item.file) end
+    end
+
+    if G_reader_settings:nilOrTrue("prerender_clean_history") then
+        local ReadHistory = require("readhistory")
+        local changed = false
+        for _, file in ipairs(files) do
+            local snap = state.snap and state.snap[file]
+            local idx = ReadHistory:getIndexByFile(file)
+            if snap then
+                if idx and snap.hist_time == false then
+                    ReadHistory:removeItem(ReadHistory.hist[idx], idx, true)
+                    changed = true
+                elseif idx and snap.hist_time then
+                    ReadHistory.hist[idx].time = snap.hist_time
+                    changed = true
+                end
+            elseif idx and state.new_in_history and state.new_in_history[file] then
+                -- state from an older version of this plugin
+                ReadHistory:removeItem(ReadHistory.hist[idx], idx, true)
+                changed = true
+            end
+        end
+        if changed then
+            table.sort(ReadHistory.hist, function(a, b)
+                if a.time ~= b.time then return a.time > b.time end
+                return a.file < b.file
+            end)
+            ReadHistory:updateDateTimeString()
+            ReadHistory:_flush()
+        end
+        if state.lastfile then
+            G_reader_settings:saveSetting("lastfile", state.lastfile)
+        end
+        G_reader_settings:flush()
+    end
+
+    -- Last, as the steps above may touch the files.
+    local ok_coll, ReadCollection = pcall(require, "readcollection")
+    for _, file in ipairs(files) do
+        local snap = state.snap and state.snap[file]
+        if snap and snap.atime and snap.mtime and lfs.attributes(file, "mode") == "file" then
+            lfs.touch(file, snap.atime, snap.mtime)
+            if ok_coll and ReadCollection.coll then
+                local real = require("ffi/util").realpath(file) or file
+                for _, coll in pairs(ReadCollection.coll) do
+                    if coll[real] and coll[real].attr then
+                        coll[real].attr.access = snap.atime
+                    end
+                end
+            end
+        end
+    end
+    -- The file browser listed the books with their new access times: re-list.
+    local FileManager = require("apps/filemanager/filemanager")
+    if FileManager.instance and FileManager.instance.file_chooser then
+        FileManager.instance.file_chooser:refreshPath()
+    end
+end
+
+function Prerender:onPrerenderRestoreSleep()
+    if getState() and running_in_this_process then
+        UIManager:show(InfoMessage:new{ text = _("A pre-rendering run is in progress. Stop it first."), timeout = 3 })
+        return true
+    end
+    keepAwake(false, true)
+    UIManager:show(InfoMessage:new{ text = _("Sleep and screensaver settings restored."), timeout = 2 })
+    return true
 end
 
 function Prerender:onPrerenderStop()
@@ -633,6 +752,12 @@ function Prerender:addToMainMenu(menu_items)
                 text = _("Stop pre-rendering"),
                 enabled_func = function() return getState() ~= nil end,
                 callback = function() self:onPrerenderStop() end,
+            },
+            {
+                text = _("Restore sleep settings"),
+                help_text = _("Lets the device sleep and show the screensaver again, if a pre-rendering run left them disabled (e.g. after a crash)."),
+                enabled_func = function() return not (getState() and running_in_this_process) end,
+                callback = function() self:onPrerenderRestoreSleep() end,
                 separator = true,
             },
             {
